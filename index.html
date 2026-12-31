@@ -708,6 +708,9 @@ body.calm :is(#chat,.msg,.say,.say img){animation:none!important}
 #chat .msg{direction:ltr;justify-content:flex-start}#chat .msg.mine{direction:ltr;justify-content:flex-end}
 .bub{border-radius:20px 20px 20px 7px}.mine .bub{border-radius:20px 20px 7px 20px}
 #chat header .cbtn{width:44px;height:44px;min-height:44px}
+/* پیام‌ها باید روی چت و پنجره‌ها دیده شوند */
+#toast{z-index:30!important}#chat~#toast,body.chatting #toast{bottom:auto;top:76px}
+#micdlg{text-align:center;width:min(90vw,380px)}#micdlg p{margin:12px 0;font-weight:700;line-height:1.9}
 </style>
 </head>
 <body>
@@ -16099,24 +16102,6 @@ function sendText() {
 
 // ── ویس ──
 let recorder = null, recTick = 0, recStart = 0;
-async function startRec() {
-  if (recorder) return;
-  let stream;
-  try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); }
-  catch { return toast('میکروفون در دسترس نیست؛ اجازه‌ی میکروفون را بررسی کنید'); }
-  const parts = [], r = new MediaRecorder(stream, { audioBitsPerSecond: 24000 });
-  recorder = r; recStart = Date.now();
-  r.ondataavailable = e => parts.push(e.data);
-  r.onstop = () => {
-    stream.getTracks().forEach(t => t.stop()); clearInterval(recTick); recorder = null; $('#recbar').hidden = true; $('#bar').hidden = false;
-    if (!r.send) return;
-    const dur = (Date.now() - recStart) / 1000, reader = new FileReader();
-    reader.onload = () => { if (reader.result.length > MAXA) return toast('ویس خیلی طولانی است'); post({ audio: reader.result, dur }); chatEnd(); };
-    reader.readAsDataURL(new Blob(parts, { type: r.mimeType }));
-  };
-  r.start(); $('#recbar').hidden = false; $('#bar').hidden = true; $('#rtime').textContent = mmss(0);
-  recTick = setInterval(() => { const s = (Date.now() - recStart) / 1000; $('#rtime').textContent = mmss(s); if (s >= 30) stopRec(true); }, 250);
-}
 function stopRec(send) { if (recorder?.state === 'recording') { recorder.send = send; recorder.stop(); } }
 let playing = null;
 function playVoice(box) {
@@ -16309,6 +16294,64 @@ history.replaceState({ g: 0 }, '');
 
 const render34 = render;
 render = top => { render34(top); playerBar(); drawChat(); };
+
+// ═════ نسخه‌ی ۳۵: ویسِ مطمئن ═════
+document.body.insertAdjacentHTML('beforeend', `<input type="file" id="vfile" accept="audio/*" capture hidden>
+<dialog id="micdlg"><div class="ask-ic">${IX.mic}</div><p id="mictext"></p><button class="main" id="mic-file">ضبط با ضبط‌کننده‌ی گوشی</button><button class="alt" id="mic-retry">دوباره امتحان کن</button><button class="alt" id="mic-close">بستن</button></dialog>`);
+function micHelp(text) { $('#mictext').textContent = text; if (!$('#micdlg').open) $('#micdlg').showModal(); }
+const micReason = err => {
+  if (!window.isSecureContext) return 'ضبط فقط روی لینک امن (https) کار می‌کند. بازی را از لینک سایت باز کنید، نه از فایل.';
+  if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) return 'این مرورگر ضبط صدا را پشتیبانی نمی‌کند. لینک را در Chrome یا Safari باز کنید (نه داخل تلگرام یا اینستاگرام).';
+  if (err?.name === 'NotAllowedError' || err?.name === 'SecurityError') return 'اجازه‌ی میکروفون بسته است. روی نشان کنار آدرس سایت بزنید، «مجوزها» و سپس «میکروفون» را روی «مجاز» بگذارید. در تنظیمات گوشی هم اجازه‌ی میکروفونِ مرورگر روشن باشد.';
+  if (err?.name === 'NotFoundError') return 'میکروفونی پیدا نشد.';
+  if (err?.name === 'NotReadableError') return 'برنامه‌ی دیگری (مثلاً تماس) از میکروفون استفاده می‌کند.';
+  return `ضبط شروع نشد (${err?.name || 'خطای ناشناخته'}).`;
+};
+// قالبی که روی بیشتر گوشی‌ها پخش شود
+const voiceType = () => ['audio/mp4;codecs=mp4a.40.2', 'audio/webm;codecs=opus', 'audio/mp4', 'audio/ogg;codecs=opus'].find(t => MediaRecorder.isTypeSupported?.(t)) || '';
+function sendAudio(blob, dur) {
+  const reader = new FileReader();
+  reader.onload = () => {
+    if (reader.result.length > MAXA) return toast('ویس خیلی طولانی است؛ کوتاه‌تر ضبط کنید');
+    if (post({ audio: reader.result.replace(/^data:(?!audio|video)[^;,]*/, 'data:audio/mp4'), dur })) chatEnd();
+  };
+  reader.readAsDataURL(blob);
+}
+let asking = false;
+async function startRec() {
+  if (recorder || asking) return;
+  if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) return micHelp(micReason());
+  asking = true;
+  $('#tray').hidden = true; $('#recbar').hidden = false; $('#bar').hidden = true;
+  $('#rtime').textContent = 'اجازه‌ی میکروفون…';
+  const restore = () => { $('#recbar').hidden = true; $('#bar').hidden = false; };
+  let stream, r;
+  const parts = [];
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    if ($('#chat').hidden || $('#recbar').hidden) { stream.getTracks().forEach(t => t.stop()); return restore(); }
+    const type = voiceType();
+    r = new MediaRecorder(stream, { ...(type && { mimeType: type }), audioBitsPerSecond: 24000 });
+    r.ondataavailable = e => { if (e.data.size) parts.push(e.data); };
+    r.onstop = () => {
+      stream.getTracks().forEach(t => t.stop()); clearInterval(recTick); recorder = null; restore();
+      if (!r.send) return;
+      if (!parts.length) return toast('صدایی ضبط نشد؛ دوباره امتحان کنید');
+      sendAudio(new Blob(parts, { type: (r.mimeType || type || 'audio/mp4').split(';')[0] }), (Date.now() - recStart) / 1000);
+    };
+    r.start(500);
+  } catch (err) {
+    stream?.getTracks().forEach(t => t.stop()); restore();
+    return micHelp(micReason(err));
+  } finally { asking = false; }
+  recorder = r; recStart = Date.now(); $('#rtime').textContent = mmss(0); navigator.vibrate?.(20);
+  recTick = setInterval(() => { const s = (Date.now() - recStart) / 1000; $('#rtime').textContent = mmss(s); if (s >= 25) stopRec(true); }, 250);
+}
+$('#rcancel').onclick = () => { if (recorder) stopRec(false); else { $('#recbar').hidden = true; $('#bar').hidden = false; } };
+$('#mic-close').onclick = () => $('#micdlg').close();
+$('#mic-retry').onclick = () => { $('#micdlg').close(); startRec(); };
+$('#mic-file').onclick = () => { $('#micdlg').close(); $('#vfile').click(); };
+$('#vfile').onchange = e => { const f = e.target.files[0]; if (f) sendAudio(f, 0); e.target.value = ''; };
 
 try {
   const n = JSON.parse(localStorage.getItem(NKEY));
